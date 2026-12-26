@@ -29,8 +29,8 @@ from pathlib import Path
 APP_NAME = "vrcx2trakt"
 LEGACY_APP_NAME = "vrcx-trakt"
 
-# Cinema sources read from VRCX plus Illumination Media entries read from VRChat logs.
-SOURCES = ("PopcornPalace", "Movie&Chill", "LSMedia", "IlluminationMedia")
+# Cinema sources read from VRCX, Illumination Media entries from VRChat logs and nya.llc links.
+SOURCES = ("PopcornPalace", "Movie&Chill", "LSMedia", "IlluminationMedia", "NyaMedia")
 
 
 # --------------------------------------------------------------------------- #
@@ -155,6 +155,10 @@ def review_path() -> Path:
 
 def match_cache_path() -> Path:
     return state_file("match-cache.json")
+
+
+def nya_titles_path() -> Path:
+    return state_file("nya-titles.json")
 
 
 def pushed_state_path() -> Path:

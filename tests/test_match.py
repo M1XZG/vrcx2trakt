@@ -160,3 +160,39 @@ def test_non_popcorn_year_mismatch_remains_excluded():
     }
 
     assert match.suggested_include(candidate, resolved) == 0
+
+
+def test_nya_tmdb_candidates_resolve_by_tmdb_id():
+    client = object.__new__(TraktClient)
+
+    def request(method, path, **kwargs):
+        if path == "/search/tmdb/49018" and kwargs["params"] == {"type": "movie"}:
+            return [{"type": "movie", "movie": {
+                "title": "Insidious", "year": 2010, "ids": {"trakt": 31000, "slug": "insidious-2010"}}}]
+        if path == "/search/tmdb/1399" and kwargs["params"] == {"type": "show"}:
+            return [{"type": "show", "show": {
+                "title": "Game of Thrones", "year": 2011, "ids": {"trakt": 1390, "slug": "game-of-thrones"}}}]
+        if path == "/shows/game-of-thrones/seasons/2/episodes/3":
+            return {"season": 2, "number": 3, "title": "What Is Dead May Never Die", "ids": {"trakt": 73500}}
+        raise AssertionError(path)
+
+    client._request = request
+    movie = {"source": "NyaMedia", "parsed_title": "TMDB movie 49018", "media_type": "movie", "tmdb_id": 49018}
+    episode = {
+        "source": "NyaMedia", "parsed_title": "TMDB show 1399", "media_type": "episode",
+        "tmdb_id": 1399, "episode": {"show": "TMDB show 1399", "season": 2, "episode": 3},
+    }
+
+    resolved_movie = match.resolve(client, movie)
+    assert (resolved_movie["trakt_id"], resolved_movie["trakt_year"]) == (31000, 2010)
+    assert match.suggested_include(movie, resolved_movie) == 1
+    assert match.cache_key(movie) == "tmdb-mv|49018"
+    resolved_episode = match.resolve(client, episode)
+    assert resolved_episode["trakt_id"] == 73500
+    assert match.cache_key(episode) == "tmdb-ep|1399|2|3"
+
+
+def test_yearless_nya_title_needs_a_single_exact_trakt_match():
+    cand = {"source": "NyaMedia", "media_type": "movie", "parsed_title": "Bad Day", "parsed_year": None}
+    assert match.suggested_include(cand, {"trakt_id": 1, "exact_title_match_count": 1}) == 1
+    assert match.suggested_include(cand, {"trakt_id": 1, "exact_title_match_count": 3}) == 0

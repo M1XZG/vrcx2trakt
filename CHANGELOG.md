@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Nya Media (nya.llc) stream plays are now extracted from VRCX in any world. Film and TV links resolve on Trakt by TMDB id, and meow library links take their title from the stream playlist.
+
 ## [1.1.3] - 2026-11-03
 
 ### Fixed
