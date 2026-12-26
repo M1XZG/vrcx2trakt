@@ -239,6 +239,62 @@ class TraktClient:
             "exact_title_match_count": len(exact_matches),
         }
 
+    def lookup_tmdb(self, tmdb_id: int | str, kind: str) -> dict[str, Any] | None:
+        """Return the Trakt movie or show for a TMDB id, or None."""
+        results = self._request(
+            "GET", f"/search/tmdb/{int(tmdb_id)}", params={"type": kind}, auth=False
+        )
+        for item in results or []:
+            if item.get("type") == kind and item.get(kind):
+                return item[kind]
+        return None
+
+    def movie_by_tmdb(self, tmdb_id: int | str) -> dict[str, Any] | None:
+        movie = self.lookup_tmdb(tmdb_id, "movie")
+        if not movie:
+            return None
+        ids = movie.get("ids") or {}
+        return {
+            "trakt_id": ids.get("trakt"),
+            "title": movie.get("title"),
+            "year": movie.get("year"),
+            "slug": ids.get("slug"),
+            "score": "",
+            "imdb": ids.get("imdb"),
+            "tmdb": ids.get("tmdb"),
+            "exact_title_match_count": 1,
+        }
+
+    def resolve_tmdb_episode(
+        self,
+        tmdb_show_id: int | str,
+        season: int | str,
+        episode: int | str,
+    ) -> dict[str, Any] | None:
+        show = self.lookup_tmdb(tmdb_show_id, "show")
+        show_ref = show and ((show.get("ids") or {}).get("slug") or (show.get("ids") or {}).get("trakt"))
+        if not show_ref:
+            return None
+        try:
+            ep = self._request(
+                "GET",
+                f"/shows/{show_ref}/seasons/{int(season)}/episodes/{int(episode)}",
+                auth=False,
+            )
+        except TraktAPIError as exc:
+            if exc.status_code == 404:
+                return None
+            raise
+        ids = ep.get("ids") or {}
+        return {
+            "show_trakt_id": (show.get("ids") or {}).get("trakt"),
+            "episode_trakt_id": ids.get("trakt"),
+            "show_title": show.get("title"),
+            "season": ep.get("season"),
+            "number": ep.get("number"),
+            "episode_title": ep.get("title"),
+        }
+
     def search_shows(
         self,
         title: str,

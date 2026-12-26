@@ -143,3 +143,75 @@ def test_collapse_rows_deduplicates_same_source_title_year_and_date():
     assert candidate["watched_at"] == "2026-06-25T22:06:44.000Z"
     assert candidate["play_count"] == 2
     assert candidate["row_ids"] == [1, 2]
+
+
+def test_nya_title_from_meow_playlist_segment_folder():
+    playlist = (
+        "#EXTM3U\n#EXTINF:10.4,\n"
+        "https://iqxp-m-cdn-ahct.vrcdn.org/m/a/"
+        "ThemeowAdventuresmeowofmeowTintin-yfben5RfyA_pLFe/meow_000.svg\n"
+    )
+    assert extract.nya_title_from_playlist(playlist) == "The Adventures of Tintin"
+    # The random id can itself contain hyphens.
+    assert extract.nya_title_from_playlist(
+        "https://kirky-weed-s1.vrcdn.org/m/BadmeowDay-_ZMSRb-iA4dlCZvQy0v_Ul/meow_000.woff\n"
+    ) == "Bad Day"
+
+
+def _nya_db(urls):
+    import sqlite3
+
+    conn = sqlite3.connect(":memory:")
+    conn.execute(
+        "CREATE TABLE gamelog_video_play (id INTEGER PRIMARY KEY, created_at TEXT, "
+        "video_url TEXT, video_name TEXT, video_id TEXT, location TEXT)"
+    )
+    for index, url in enumerate(urls, start=1):
+        conn.execute(
+            "INSERT INTO gamelog_video_play VALUES (?, ?, ?, '', '', 'wrld_x:1')",
+            (index, f"2026-12-25T20:5{index}:00.000Z", url),
+        )
+    return conn
+
+
+def test_fetch_nya_rows_reads_meow_titles_and_tmdb_links():
+    from datetime import date
+
+    conn = _nya_db([
+        "https://nya.llc/stream/meow/483e9465",
+        "https://nya.llc/stream/charlie/49018",
+        "https://nya.llc/stream/delta/1399.2.3",
+        "https://nya.llc/stream/meow/expired",
+        "https://www.youtube.com/watch?v=x",
+    ])
+    playlists = {
+        "https://nya.llc/stream/meow/483e9465":
+            "https://s1.vrcdn.org/m/Flubber-qMcrfn-sExfvO5rz5NX9NW/meow_000.woff2\n",
+    }
+    calls = []
+
+    def fetch(url):
+        calls.append(url)
+        return playlists.get(url)
+
+    titles = {}
+    rows = extract.fetch_nya_rows(conn, titles, fetch=fetch, today=date(2026, 12, 26))
+
+    assert [row[2] for row in rows] == ["Flubber", "TMDB movie 49018", "TMDB show 1399 S2E3"]
+    assert rows[1][5]["tmdb_id"] == 49018
+    assert rows[2][5]["episode"]["season"] == 2
+    assert titles["https://nya.llc/stream/meow/expired"]["title"] is None
+
+    # Hits and recent misses are not fetched again; misses retry after a week.
+    calls.clear()
+    extract.fetch_nya_rows(conn, titles, fetch=fetch, today=date(2026, 12, 30))
+    assert calls == []
+    extract.fetch_nya_rows(conn, titles, fetch=fetch, today=date(2027, 1, 3))
+    assert calls == ["https://nya.llc/stream/meow/expired"]
+
+    candidates, counts = extract.collapse_rows(rows, {}, {})
+    assert counts["NyaMedia"] == 3
+    flubber = next(c for c in candidates if c["parsed_title"] == "Flubber")
+    assert flubber["media_type"] == "movie" and "tmdb_id" not in flubber
+    tmdb_movie = next(c for c in candidates if c.get("tmdb_id") == 49018)
+    assert tmdb_movie["media_type"] == "movie"

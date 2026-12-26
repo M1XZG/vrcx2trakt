@@ -61,6 +61,11 @@ def save_cache(path: str | os.PathLike[str], cache: dict) -> None:
 
 
 def cache_key(cand: dict) -> str:
+    if cand.get("tmdb_id") is not None:
+        if cand["media_type"] == "episode":
+            ep = cand.get("episode") or {}
+            return f"tmdb-ep|{cand['tmdb_id']}|{ep.get('season')}|{ep.get('episode')}"
+        return f"tmdb-mv|{cand['tmdb_id']}"
     if cand["media_type"] == "episode":
         ep = cand.get("episode") or {}
         show, year, _ = show_details_from_episode(ep.get("show", ""))
@@ -71,18 +76,22 @@ def cache_key(cand: dict) -> str:
 def resolve(client, cand: dict) -> dict | None:
     """Return a normalized match dict, or None if nothing resolved."""
     mt = cand["media_type"]
+    tmdb_id = cand.get("tmdb_id")
     if mt == "episode":
         ep = cand.get("episode") or {}
-        show, year, episode_title = show_details_from_episode(ep.get("show", ""))
-        if not show:
-            return None
-        m = client.resolve_episode(
-            show,
-            ep.get("season"),
-            ep.get("episode"),
-            year=year,
-            episode_title=episode_title,
-        )
+        if tmdb_id is not None:
+            m = client.resolve_tmdb_episode(tmdb_id, ep.get("season"), ep.get("episode"))
+        else:
+            show, year, episode_title = show_details_from_episode(ep.get("show", ""))
+            if not show:
+                return None
+            m = client.resolve_episode(
+                show,
+                ep.get("season"),
+                ep.get("episode"),
+                year=year,
+                episode_title=episode_title,
+            )
         if not m or not m.get("episode_trakt_id"):
             return None
         s, n = m.get("season"), m.get("number")
@@ -98,7 +107,10 @@ def resolve(client, cand: dict) -> dict | None:
         }
 
     # movie / unknown -> attempt a movie search
-    m = client.search_movie(cand["parsed_title"], cand.get("parsed_year"))
+    if tmdb_id is not None:
+        m = client.movie_by_tmdb(tmdb_id)
+    else:
+        m = client.search_movie(cand["parsed_title"], cand.get("parsed_year"))
     if not m or not m.get("trakt_id"):
         return None
     return {
@@ -127,6 +139,14 @@ def suggested_include(cand: dict, match: dict | None) -> int:
         return 0
     if cand["media_type"] == "unknown":
         return 0  # likely music/clip; let the user opt in
+    if (
+        cand.get("source") == "NyaMedia"
+        and cand["media_type"] == "movie"
+        and cand.get("tmdb_id") is None
+        and not cand.get("parsed_year")
+        and match.get("exact_title_match_count") != 1
+    ):
+        return 0  # yearless meow title with no single exact match; review it
     if movie_year_mismatch(cand, match):
         if cand.get("source") == "PopcornPalace" and match.get("exact_title_match_count") == 1:
             return 1

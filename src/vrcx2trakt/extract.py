@@ -1,7 +1,8 @@
 """Extract VRChat cinema watches from the VRCX database into Trakt sync candidates.
 
 Reads a copy of the live VRCX SQLite database and supplements it with
-Illumination Media plays from VRChat output logs. Each entry is parsed into a
+Illumination Media plays from VRChat output logs and Nya Media (nya.llc)
+stream links, which VRCX records without a title. Each entry is parsed into a
 title/year, classified as movie/episode/unknown, collapsed into a single watch,
 and written to ``candidates.json``.
 """
@@ -14,7 +15,7 @@ import re
 import shutil
 import sqlite3
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
@@ -48,6 +49,18 @@ ILLUMINATION_FILENAME_RE = re.compile(
 )
 ILLUMINATION_WORLD = "Illumination Media Player"
 ILLUMINATION_SOURCE = "IlluminationMedia"
+
+NYA_SOURCE = "NyaMedia"
+NYA_STREAM_RE = re.compile(
+    r"^https?://(?:www\.)?nya\.llc/stream/(?P<provider>[A-Za-z]+)/(?P<ref>[^/?#\s]+)",
+    re.IGNORECASE,
+)
+# Film links end in the TMDB id; TV links add ".season.episode".
+NYA_TMDB_REF_RE = re.compile(r"^(?P<tmdb>\d+)(?:\.(?P<season>\d+)\.(?P<episode>\d+))?$")
+# Meow library playlists name their VRCDN segment folder after the title, with
+# "meow" in place of spaces and a random id after the first hyphen.
+NYA_SEGMENT_DIR_RE = re.compile(r"/m/(?:[^/]+/)*(?P<folder>[^/]+)/[^/]+$")
+NYA_TITLE_RETRY = timedelta(days=7)
 
 
 def ensure_parent(path: str | os.PathLike[str]) -> None:
@@ -145,6 +158,11 @@ def parse_video_name(source, raw_name):
         if match:
             title = clean_spaces(match.group("title"))
             return title, int(match.group("year")), "movie", None
+    elif source == NYA_SOURCE:
+        match = YEAR_PARENS_RE.match(raw_name)
+        if match:
+            return clean_spaces(match.group("title")), int(match.group("year")), "movie", None
+        return clean_unknown_title(raw_name), None, "movie", None
 
     return clean_unknown_title(raw_name), None, "unknown", None
 
@@ -266,13 +284,111 @@ def fetch_illumination_rows(log_dir):
     return rows
 
 
+def nya_title_from_playlist(text):
+    """Return the title encoded in a Nya Media meow playlist's segment folder."""
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = NYA_SEGMENT_DIR_RE.search(urlsplit(line).path)
+        if not match:
+            return None
+        name = unquote(match.group("folder")).split("-", 1)[0]
+        title = clean_spaces(re.sub("meow", " ", name, flags=re.IGNORECASE))
+        return title or None
+    return None
+
+
+def fetch_nya_playlist(url):
+    """Download a meow playlist, or return None if it is no longer served."""
+    import requests
+
+    try:
+        resp = requests.get(url, timeout=15, headers={"User-Agent": "vrcx2trakt"})
+    except requests.RequestException:
+        return None
+    if resp.status_code != 200:
+        return None
+    return resp.text
+
+
+def load_nya_titles(path):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def nya_meow_title(url, titles, fetch, today):
+    """Look up a meow stream's title, caching hits and retrying misses weekly."""
+    cached = titles.get(url)
+    if cached and cached.get("title"):
+        return cached["title"]
+    if cached and cached.get("checked"):
+        try:
+            if today - date.fromisoformat(cached["checked"]) < NYA_TITLE_RETRY:
+                return None
+        except ValueError:
+            pass
+    title = nya_title_from_playlist(fetch(url))
+    titles[url] = {"title": title, "checked": today.isoformat()}
+    return title
+
+
+def fetch_nya_rows(conn, titles=None, fetch=fetch_nya_playlist, today=None):
+    """Turn VRCX's untitled nya.llc plays into rows with a title or TMDB id."""
+    titles = {} if titles is None else titles
+    today = today or date.today()
+    rows = []
+    cursor = conn.execute(
+        "SELECT id, COALESCE(created_at, ''), COALESCE(video_url, ''), COALESCE(location, '') "
+        "FROM gamelog_video_play WHERE video_url LIKE '%nya.llc/stream/%' "
+        "ORDER BY created_at ASC, id ASC"
+    )
+    for row_id, created_at, url, location in cursor:
+        match = NYA_STREAM_RE.match(url.strip())
+        if not match:
+            continue
+        provider, ref = match.group("provider").lower(), match.group("ref")
+        if provider == "meow":
+            title = nya_meow_title(url.strip(), titles, fetch, today)
+            if title:
+                rows.append((row_id, created_at, title, NYA_SOURCE, location))
+            continue
+
+        tmdb = NYA_TMDB_REF_RE.match(ref)
+        if not tmdb:
+            continue
+        tmdb_id = int(tmdb.group("tmdb"))
+        if tmdb.group("season"):
+            season, number = int(tmdb.group("season")), int(tmdb.group("episode"))
+            extra = {
+                "parsed_title": f"TMDB show {tmdb_id}",
+                "media_type": "episode",
+                "episode": {"show": f"TMDB show {tmdb_id}", "season": season, "episode": number},
+                "tmdb_id": tmdb_id,
+            }
+            raw_name = f"TMDB show {tmdb_id} S{season}E{number}"
+        else:
+            extra = {"parsed_title": f"TMDB movie {tmdb_id}", "media_type": "movie", "tmdb_id": tmdb_id}
+            raw_name = f"TMDB movie {tmdb_id}"
+        rows.append((row_id, created_at, raw_name, NYA_SOURCE, location, extra))
+    return rows
+
+
 def collapse_rows(rows, by_world_id, by_location):
     raw_counts = Counter()
     collapsed = {}
 
-    for row_id, created_at, raw_name, source, location in rows:
+    for row_id, created_at, raw_name, source, location, *rest in rows:
+        extra = rest[0] if rest else {}
         raw_counts[source] += 1
         parsed_title, parsed_year, media_type, episode = parse_video_name(source, raw_name)
+        parsed_title = extra.get("parsed_title", parsed_title)
+        media_type = extra.get("media_type", media_type)
+        episode = extra.get("episode", episode)
         date = watched_date(created_at)
         world_id, world_name = resolve_world(location, by_world_id, by_location)
         key = (source, parsed_title, parsed_year, date)
@@ -291,6 +407,8 @@ def collapse_rows(rows, by_world_id, by_location):
             "play_count": 1,
             "row_ids": [row_id],
         }
+        if extra.get("tmdb_id") is not None:
+            candidate["tmdb_id"] = extra["tmdb_id"]
 
         if key not in collapsed:
             collapsed[key] = candidate
@@ -376,6 +494,10 @@ def run_extract(
         rows = fetch_rows(conn)
         resolved_log_dir = config.resolve_vrchat_log_dir(log_dir)
         rows.extend(fetch_illumination_rows(resolved_log_dir))
+        nya_titles_path = config.nya_titles_path()
+        nya_titles = load_nya_titles(nya_titles_path)
+        rows.extend(fetch_nya_rows(conn, nya_titles))
+        write_json(nya_titles_path, nya_titles)
         by_location.setdefault(
             ILLUMINATION_WORLD, ("", ILLUMINATION_WORLD)
         )
